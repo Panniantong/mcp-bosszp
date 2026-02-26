@@ -13,6 +13,7 @@ import threading
 from dataclasses import dataclass, asdict
 from typing import Any, Dict, List, Optional, Union
 from pathlib import Path
+from urllib.parse import urlencode
 
 import requests
 from fastmcp import FastMCP, Context
@@ -80,6 +81,11 @@ class BossZhipinState:
         self.session = None
         self.static_dir = Path("static")
         self.static_dir.mkdir(exist_ok=True)
+        # Persistent Playwright browser for API calls (bypasses anti-bot detection)
+        self._playwright = None
+        self._browser = None
+        self._context = None
+        self._page = None
 
     def get_session(self) -> requests.Session:
         """获取或创建HTTP会话"""
@@ -104,6 +110,228 @@ class BossZhipinState:
         if self.session:
             self.session.cookies.clear()
             self.session = None
+
+    async def ensure_playwright(self):
+        """确保 Playwright 浏览器实例就绪，用于 API 调用。
+
+        使用浏览器内的 fetch() 发请求，绕过 Boss直聘的反脚本检测。
+        Playwright 的 Chromium 实例具备真实的 TLS 指纹和浏览器环境。
+
+        如果账户被标记为异常（code 36），会尝试通过安全验证页面恢复。
+        """
+        # Check if existing page is still alive
+        if self._page is not None:
+            try:
+                await self._page.evaluate("1")
+                return self._page
+            except Exception:
+                # Page is dead, recreate
+                await self.close_playwright()
+
+        # Start new Playwright instance with anti-detection
+        self._playwright = await async_playwright().start()
+        self._browser = await self._playwright.chromium.launch(
+            headless=True,
+            args=[
+                '--disable-blink-features=AutomationControlled',
+                '--no-sandbox',
+                '--disable-setuid-sandbox',
+                '--disable-infobars',
+                '--window-size=1920,1080',
+            ]
+        )
+        self._context = await self._browser.new_context(
+            user_agent='Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+            viewport={'width': 1920, 'height': 1080},
+            locale='zh-CN',
+            timezone_id='Asia/Shanghai',
+        )
+
+        # Anti-detection: override navigator.webdriver
+        await self._context.add_init_script("""
+            Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
+            Object.defineProperty(navigator, 'plugins', {
+                get: () => [1, 2, 3, 4, 5],
+            });
+            Object.defineProperty(navigator, 'languages', {
+                get: () => ['zh-CN', 'zh', 'en'],
+            });
+            window.chrome = { runtime: {} };
+        """)
+
+        # Set cookies from login state
+        if self.login_status.cookie:
+            cookies = []
+            for cookie_pair in self.login_status.cookie.split('; '):
+                if '=' in cookie_pair:
+                    name, value = cookie_pair.split('=', 1)
+                    cookies.append({
+                        'name': name.strip(),
+                        'value': value.strip(),
+                        'domain': '.zhipin.com',
+                        'path': '/'
+                    })
+            if cookies:
+                await self._context.add_cookies(cookies)
+
+        self._page = await self._context.new_page()
+
+        # Navigate to zhipin.com to establish browser context (same-origin for fetch)
+        print("[Playwright] 正在初始化浏览器，导航到 zhipin.com ...")
+        await self._page.goto(
+            'https://www.zhipin.com/web/geek/job',
+            wait_until='domcontentloaded',
+            timeout=30000
+        )
+
+        # Wait a bit for JS to initialize
+        await asyncio.sleep(2)
+
+        current_url = self._page.url
+
+        # Handle security verification redirect (code 36)
+        if 'verify' in current_url or 'security-check' in current_url:
+            print(f"[Playwright] ⚠️ 检测到安全验证页面: {current_url}")
+            await self._handle_security_verify()
+
+        print(f"[Playwright] ✅ 浏览器初始化完成 (URL: {self._page.url})")
+        return self._page
+
+    async def _handle_security_verify(self):
+        """尝试处理安全验证页面（Geetest 极验验证）
+
+        如果是 Geetest 的"点击按钮进行验证"类型，尝试自动点击。
+        如果需要拼图/滑块等人工验证，记录并提示用户。
+        """
+        page = self._page
+        print("[安全验证] 开始处理安全验证...")
+
+        try:
+            # Wait for Geetest to load
+            await page.wait_for_selector('.geetest_radar_btn', timeout=10000)
+            print("[安全验证] 发现 Geetest 验证按钮")
+
+            await asyncio.sleep(1)
+
+            # Click the Geetest button
+            await page.click('.geetest_radar_btn')
+            print("[安全验证] 已点击 Geetest 验证按钮，等待验证结果...")
+
+            # Wait for verification to complete (max 15 seconds)
+            for i in range(15):
+                await asyncio.sleep(1)
+                current_url = page.url
+
+                # Check if we were redirected away from verify page
+                if 'verify' not in current_url and 'security-check' not in current_url:
+                    print(f"[安全验证] ✅ 验证通过！已跳转到: {current_url}")
+
+                    # Update cookies after verification
+                    all_cookies = await self._context.cookies()
+                    cookie_str = '; '.join([f"{c['name']}={c['value']}" for c in all_cookies
+                                           if c['domain'].endswith('.zhipin.com')])
+                    if cookie_str:
+                        self.login_status.cookie = cookie_str
+                        print(f"[安全验证] Cookie 已更新 ({len(all_cookies)} 个)")
+                    return
+
+                # Check if Geetest shows success
+                success = await page.query_selector('.geetest_success')
+                if success and await success.is_visible():
+                    print("[安全验证] ✅ Geetest 验证成功！等待跳转...")
+                    await asyncio.sleep(3)
+                    return
+
+            print("[安全验证] ⚠️ 自动验证超时，可能需要手动完成验证（如拼图/滑块）")
+            print("[安全验证] 请在浏览器中访问 Boss直聘 网站完成安全验证后重试")
+
+        except Exception as e:
+            print(f"[安全验证] ⚠️ 验证处理失败: {e}")
+            print("[安全验证] 将继续使用当前浏览器状态尝试 API 调用")
+
+    async def api_get(self, url: str, params: dict = None, extra_headers: dict = None) -> dict:
+        """通过 Playwright 浏览器发起 API GET 请求。
+
+        优先使用浏览器内的 fetch()（保持 TLS 指纹一致），
+        如果 fetch() 失败（如页面被重定向），回退到 page.goto()。
+
+        Args:
+            url: API URL
+            params: 查询参数字典
+            extra_headers: 额外的请求头（如 zp_token）
+
+        Returns:
+            API 响应的 JSON 字典
+        """
+        page = await self.ensure_playwright()
+
+        # Build full URL with query params
+        if params:
+            full_url = f"{url}?{urlencode(params)}"
+        else:
+            full_url = url
+
+        headers_js = json.dumps(extra_headers or {})
+
+        # Try fetch() first (best approach: runs inside browser JS context)
+        try:
+            result = await page.evaluate("""
+                async ([url, headersJson]) => {
+                    const extraHeaders = JSON.parse(headersJson);
+                    const headers = {
+                        'Accept': 'application/json, text/plain, */*',
+                        ...extraHeaders
+                    };
+                    const resp = await fetch(url, {
+                        method: 'GET',
+                        credentials: 'include',
+                        headers: headers
+                    });
+                    return await resp.json();
+                }
+            """, [full_url, headers_js])
+            return result
+        except Exception as fetch_err:
+            print(f"[API] fetch() 失败 ({fetch_err})，回退到 page.goto()")
+
+        # Fallback: navigate directly to the API URL
+        try:
+            resp = await page.goto(full_url, wait_until='domcontentloaded', timeout=15000)
+            if resp and resp.status == 200:
+                body = await page.evaluate("document.body ? document.body.innerText : ''")
+                return json.loads(body)
+            else:
+                raise Exception(f"HTTP {resp.status if resp else 'None'}")
+        except json.JSONDecodeError:
+            body_text = await page.evaluate("document.body ? document.body.innerText : ''")
+            raise Exception(f"API 返回非 JSON: {body_text[:200]}")
+        except Exception as goto_err:
+            # Last resort: use context.request (Playwright's built-in HTTP client)
+            print(f"[API] page.goto() 失败 ({goto_err})，尝试 context.request")
+            api_headers = {
+                'Referer': 'https://www.zhipin.com/web/geek/job',
+                'Origin': 'https://www.zhipin.com',
+                **(extra_headers or {})
+            }
+            api_resp = await self._context.request.get(full_url, headers=api_headers)
+            return await api_resp.json()
+
+    async def close_playwright(self):
+        """关闭 Playwright 浏览器实例"""
+        try:
+            if self._browser:
+                await self._browser.close()
+        except Exception:
+            pass
+        try:
+            if self._playwright:
+                await self._playwright.stop()
+        except Exception:
+            pass
+        self._page = None
+        self._context = None
+        self._browser = None
+        self._playwright = None
 
 
 # 全局状态实例
@@ -527,8 +755,8 @@ class BossZhipinAPI:
     }
 
     @staticmethod
-    async def get_job_list(session: requests.Session, params: dict) -> dict:
-        """获取职位列表"""
+    async def get_job_list(boss_state: 'BossZhipinState', params: dict) -> dict:
+        """获取职位列表（通过 Playwright 浏览器发请求，绕过反脚本检测）"""
         url = "https://www.zhipin.com/wapi/zpgeek/pc/recommend/job/list.json"
 
         # 转换文本参数为代码
@@ -556,10 +784,12 @@ class BossZhipinAPI:
                 default_params[key] = params[key]
 
         try:
-            resp = session.get(url, params=default_params, timeout=10)
-            resp.raise_for_status()
+            # 通过 Playwright 浏览器发请求
+            extra_headers = {}
+            if boss_state.login_status.bst:
+                extra_headers['zp_token'] = boss_state.login_status.bst
 
-            data = resp.json()
+            data = await boss_state.api_get(url, params=default_params, extra_headers=extra_headers)
 
             if data.get("code") != 0:
                 raise Exception(f"API错误: {data.get('message', '未知错误')}")
@@ -600,11 +830,6 @@ class BossZhipinAPI:
                 }
             }
 
-        except requests.RequestException as e:
-            return {
-                "status": "error",
-                "message": f"网络请求失败: {str(e)}"
-            }
         except Exception as e:
             return {
                 "status": "error",
@@ -612,8 +837,8 @@ class BossZhipinAPI:
             }
 
     @staticmethod
-    async def greet_boss(session: requests.Session, security_id: str, job_id: str) -> dict:
-        """向HR发送打招呼"""
+    async def greet_boss(boss_state: 'BossZhipinState', security_id: str, job_id: str) -> dict:
+        """向HR发送打招呼（通过 Playwright 浏览器发请求，绕过反脚本检测）"""
         url = "https://www.zhipin.com/wapi/zpgeek/friend/add.json"
 
         params = {
@@ -622,10 +847,11 @@ class BossZhipinAPI:
         }
 
         try:
-            resp = session.get(url, params=params, timeout=10)
-            resp.raise_for_status()
+            extra_headers = {}
+            if boss_state.login_status.bst:
+                extra_headers['zp_token'] = boss_state.login_status.bst
 
-            data = resp.json()
+            data = await boss_state.api_get(url, params=params, extra_headers=extra_headers)
 
             if data.get("code") != 0:
                 raise Exception(f"API错误: {data.get('message', '未知错误')}")
@@ -644,11 +870,6 @@ class BossZhipinAPI:
                 }
             }
 
-        except requests.RequestException as e:
-            return {
-                "status": "error",
-                "message": f"网络请求失败: {str(e)}"
-            }
         except Exception as e:
             return {
                 "status": "error",
@@ -1182,10 +1403,6 @@ async def get_recommend_jobs_tool(
 
         await ctx.info(f"获取推荐职位: 页码{page}, 经验{experience}, 类型{job_type}, 薪资{salary}")
 
-        # 获取session并设置API请求头
-        session = state.get_session()
-        BossZhipinAPI.setup_api_headers(session, state.login_status.cookie, state.login_status.bst)
-
         # 构造API参数
         params = {
             "page": page,
@@ -1194,8 +1411,8 @@ async def get_recommend_jobs_tool(
             "salary": salary
         }
 
-        # 调用真实的API
-        result = await BossZhipinAPI.get_job_list(session, params)
+        # 通过 Playwright 浏览器调用 API（绕过反脚本检测）
+        result = await BossZhipinAPI.get_job_list(state, params)
 
         if result["status"] == "success":
             await ctx.info(f"成功获取 {result['data']['total']} 个职位")
@@ -1233,12 +1450,8 @@ async def send_greeting_tool(
 
         await ctx.info(f"发送打招呼到职位 {job_id}")
 
-        # 获取session并设置API请求头
-        session = state.get_session()
-        BossZhipinAPI.setup_api_headers(session, state.login_status.cookie, state.login_status.bst)
-
-        # 调用真实的API
-        result = await BossZhipinAPI.greet_boss(session, security_id, job_id)
+        # 通过 Playwright 浏览器调用 API（绕过反脚本检测）
+        result = await BossZhipinAPI.greet_boss(state, security_id, job_id)
 
         if result["status"] == "success":
             await ctx.info(f"打招呼发送成功: {job_id}")
@@ -1255,6 +1468,64 @@ async def send_greeting_tool(
         await ctx.error(error_msg)
         return json.dumps({
             "error": "发送打招呼失败",
+            "message": error_msg
+        }, ensure_ascii=False, indent=2)
+
+
+@mcp.tool()
+async def set_cookie_tool(
+    ctx: Context,
+    cookie: str,
+    bst: str = ""
+) -> str:
+    """手动设置登录 Cookie，用于恢复已有的登录会话。
+
+    参数说明：
+    - cookie: 完整的 Cookie 字符串（如 "wt2=xxx; wbg=0; zp_at=xxx; bst=xxx"）
+    - bst: zp_token 值（可选，如果 Cookie 中已包含 bst 则自动提取）
+    """
+    try:
+        await ctx.info("正在设置登录 Cookie...")
+
+        # 如果没有提供 bst，尝试从 cookie 中提取
+        if not bst:
+            for pair in cookie.split('; '):
+                if pair.startswith('bst='):
+                    bst = pair.split('=', 1)[1]
+                    break
+
+        # Update login status
+        state.update_login_status(
+            is_logged_in=True,
+            cookie=cookie,
+            bst=bst,
+            login_step="logged_in"
+        )
+
+        # Also update the requests session cookies
+        session = state.get_session()
+        for cookie_pair in cookie.split('; '):
+            if '=' in cookie_pair:
+                name, value = cookie_pair.split('=', 1)
+                session.cookies.set(name.strip(), value.strip())
+
+        # Close existing Playwright instance so it re-initializes with new cookies
+        await state.close_playwright()
+
+        await ctx.info("✅ Cookie 设置成功")
+
+        return json.dumps({
+            "status": "success",
+            "message": "Cookie 已设置，登录状态已更新",
+            "is_logged_in": True,
+            "has_bst": bool(bst)
+        }, ensure_ascii=False, indent=2)
+
+    except Exception as e:
+        error_msg = f"设置 Cookie 失败: {str(e)}"
+        await ctx.error(error_msg)
+        return json.dumps({
+            "status": "error",
             "message": error_msg
         }, ensure_ascii=False, indent=2)
 
